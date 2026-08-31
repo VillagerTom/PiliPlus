@@ -20,7 +20,7 @@
 // Entry:
 //
 //   dart run lib/scripts/pre_build.dart apply-patches  --platform linux
-//   dart run lib/scripts/pre_build.dart gen-build-info --platform linux [--ci]
+//   dart run lib/scripts/pre_build.dart gen-build-info --platform linux [--tag vX] [--ci]
 //   dart run lib/scripts/pre_build.dart restore-patches
 //
 // Patch matrix: lib/scripts/patches.json (declarative source of truth).
@@ -129,7 +129,7 @@ class FlutterSdk {
   }
 
   /// Cherry-pick the given hash out of the SDK history. On failure the working
-  /// tree is restored to HEAD .
+  /// tree is restored to HEAD.
   Future<void> cherryPick(String hash, [String label = '']) async {
     await _r.run(root, ['git', 'stash']);
     final cp = await _r.run(root, ['git', 'cherry-pick', hash, '--no-edit']);
@@ -562,12 +562,30 @@ Future<List<String>> applyPubPatches(String platform, PatchesMatrix matrix) asyn
 // Task: gen-build-info (writes files, does NOT export env vars)
 // ---------------------------------------------------------------------------
 
-/// Write pili_release.json (name/code/hash/time) and optionally rewrite the
-/// pubspec version, no tag resolution. The version comes straight from
-/// pubspec.yaml (with a short commit-hash suffix on android).
+/// Resolve the most recent numeric git tag (e.g. `2.1.2.3`), skipping shallow
+/// clones where tag history is unavailable.
+String? _resolveLastTag() {
+  if (File('$projectRoot/.git/shallow').existsSync()) {
+    _r.warnLine('shallow clone detected, skipping tag-based versioning');
+    return null;
+  }
+  final r = Process.runSync('git',
+      ['describe', '--tags', '--abbrev=0', '--match', '[0-9]*'],
+      workingDirectory: projectRoot);
+  if (r.exitCode == 0) {
+    final t = (r.stdout as String).trim();
+    if (t.isNotEmpty) return t;
+  }
+  return null;
+}
+
+/// Write pili_release.json (name/code/hash/time) resolved from --tag, the most
+/// recent numeric tag, or the pubspec version fallback. Never exports env vars;
+/// optional CI hints are appended to the `$GITHUB_ENV` *file*.
 Future<void> genBuildInfo(Map<String, String> opts) async {
   final platform = opts['platform'] ?? (opts['--platform'] ?? '');
   final ci = opts.containsKey('ci') || opts.containsKey('--ci');
+  final tag = opts['tag'] ?? (opts['--tag'] ?? '');
 
   final p = projectRoot;
   final count = ((await _r.run(p, ['git', 'rev-list', '--count', 'HEAD']))
@@ -576,26 +594,49 @@ Future<void> genBuildInfo(Map<String, String> opts) async {
   final head = ((await _r.run(p, ['git', 'rev-parse', 'HEAD'])).stdout as String)
       .trim();
 
-  String versionName;
-  final pubspec = File('$p/pubspec.yaml');
-  final m = pubspec.existsSync()
-      ? RegExp(r'^\s*version:\s*([0-9.]+)').firstMatch(
-          pubspec.readAsStringSync().split('\n').firstWhere(
-              (l) => RegExp(r'^\s*version:').hasMatch(l),
-              orElse: () => ''))
-      : null;
-  final mv = m?.group(1);
-  if (mv == null) {
-    _r.error('Prebuild Error: version not found');
-  }
-  versionName = mv;
-  // android builds embed the short commit hash in the version name.
-  if (platform == 'android') {
-    versionName = '$mv-${head.substring(0, 9)}';
+  String versionName, baseVersion;
+  if (tag.isNotEmpty) {
+    versionName = tag;
+    baseVersion = tag;
+  } else {
+    final lastTag = _resolveLastTag();
+    if (lastTag != null) {
+      baseVersion = lastTag;
+      versionName = lastTag;
+    } else {
+      final pubspec = File('$p/pubspec.yaml');
+      if (pubspec.existsSync()) {
+        final m = RegExp(r'^\s*version:\s*([0-9.]+)').firstMatch(
+            pubspec.readAsStringSync().split('\n').firstWhere(
+                (l) => RegExp(r'^\s*version:').hasMatch(l),
+                orElse: () => ''));
+        final mv = m?.group(1);
+        if (mv == null) {
+          _r.error('Prebuild Error: version not found');
+        } else {
+          versionName = mv;
+          baseVersion = mv;
+          // android builds embed the short commit hash in the version name
+          // so installed app metadata stays distinguishable.
+          if (platform == 'android') {
+            versionName = '$mv-${head.substring(0, 9)}';
+          }
+        }
+      } else {
+        _r.error('Prebuild Error: version not found');
+      }
+    }
   }
 
-  if (ci) {
-    _patchPubspecVersion(p, versionName, count);
+  if (ci && platform != 'linux') {
+    final parts = baseVersion.split('.');
+    var pubspecVer = '${parts[0]}.${parts[1]}.${parts[2]}';
+    // normalize a 4-segment version (2.0.7.2) to a valid semver pre-release
+    // suffix (2.0.7-2).
+    if (parts.length > 3 && parts[3].isNotEmpty) {
+      pubspecVer = '$pubspecVer-${parts[3]}';
+    }
+    _patchPubspecVersion(p, pubspecVer, count);
   }
 
   final buildTime = DateTime.now().millisecondsSinceEpoch ~/ 1000;
@@ -611,8 +652,13 @@ Future<void> genBuildInfo(Map<String, String> opts) async {
 
   final gEnv = Platform.environment['GITHUB_ENV'];
   if (gEnv != null && gEnv.isNotEmpty) {
-    File(gEnv).writeAsStringSync(
-        'version=$versionName+$count\n', mode: FileMode.append, flush: true);
+    final f = File(gEnv);
+    final s = StringBuffer()
+      ..writeln('version=$versionName+$count')
+      ..writeln('version_name=$versionName')
+      ..writeln('version_code=$count')
+      ..writeln('base_version=$baseVersion');
+    f.writeAsStringSync(s.toString(), mode: FileMode.append, flush: true);
   }
 }
 
@@ -695,7 +741,7 @@ Future<void> restorePatches() async {
 Future<void> main(List<String> args) async {
   if (args.isEmpty) {
     _r.info(
-        'Usage: dart run lib/scripts/pre_build.dart {apply-patches|gen-build-info|restore-patches} [--platform X] [--ci]');
+        'Usage: dart run lib/scripts/pre_build.dart {apply-patches|gen-build-info|restore-patches} [--platform X] [--tag T] [--ci]');
     exit(1);
   }
 
@@ -706,7 +752,7 @@ Future<void> main(List<String> args) async {
     final a = rest[i];
     if (a == '--ci') {
       opts['ci'] = 'true';
-    } else if (a == '--platform') {
+    } else if (a == '--platform' || a == '--tag') {
       if (i + 1 < rest.length) {
         opts[a] = rest[++i];
         opts[a.substring(2)] = rest[i];

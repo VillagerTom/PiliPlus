@@ -94,7 +94,7 @@ jobs:
 
             - name: Set and Extract version
               if: ${{ github.event_name == 'workflow_dispatch' }}
-              run: dart run lib/scripts/pre_build.dart gen-build-info --platform android --ci
+              run: dart run lib/scripts/pre_build.dart gen-build-info --platform android --ci --tag '${{ github.event.inputs.tag }}'
 
             - name: Flutter Build Release Apk
               if: ${{ github.event_name == 'workflow_dispatch' }}
